@@ -2610,8 +2610,8 @@ def embedded_subtitle_language_tag(properties):
 def embedded_subtitle_name_component(value):
     """Make a track title safe for a filename while retaining readable Unicode."""
     value = str(value or "").strip()
-    value = re.sub(r'[\\x00-\\x1f<>:"/\\\\|?*]', "_", value)
-    value = re.sub(r"\\s+", "_", value)
+    value = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", value)
+    value = re.sub(r"\s+", "_", value)
     value = re.sub(r"_+", "_", value).strip(" ._-")
     return value[:48].rstrip(" ._-") or ""
 
@@ -2633,7 +2633,7 @@ def plan_embedded_subtitle_export(video_path, output_dir, track, ordinal):
         suffix += "." + track_name
     base = Path(output_dir) / (Path(video_path).stem + suffix)
     final_paths = [Path(str(base) + extension)]
-    final_paths.extend(Path(str(base.with_suffix("")) + ext) for ext in companion_extensions)
+    final_paths.extend(Path(str(base) + ext) for ext in companion_extensions)
     return {
         "ordinal": ordinal,
         "extension": extension,
@@ -2648,7 +2648,7 @@ def plan_embedded_subtitle_export(video_path, output_dir, track, ordinal):
 
 def run_embedded_subtitle_export(mkvmerge, mkvextract, ffprobe):
     """Extract every supported embedded subtitle track; never writes or re-encodes video."""
-    print("\\n" + "=" * 72)
+    print("\n" + "=" * 72)
     print("獨立導出內嵌字幕")
     print("只輸出字幕檔；不建立新影片、不重編碼、不修改來源影片。")
     print("=" * 72)
@@ -2656,20 +2656,20 @@ def run_embedded_subtitle_export(mkvmerge, mkvextract, ffprobe):
         video_root = choose_folder("1/2：選擇影片根資料夾（包含 MP4／MKV／M4V）")
         output_root = choose_folder("2/2：選擇獨立的字幕輸出資料夾")
     except RuntimeError as exc:
-        print("\\n" + str(exc))
+        print("\n" + str(exc))
         input("按 Enter 結束……")
         return 1
 
     video_root = video_root.resolve()
     output_root = output_root.resolve()
     if is_within(output_root, video_root) or is_within(video_root, output_root):
-        print("\\n安全停止：字幕輸出資料夾與影片來源資料夾不能互相包含，請選擇完全獨立的輸出位置。")
+        print("\n安全停止：字幕輸出資料夾與影片來源資料夾不能互相包含，請選擇完全獨立的輸出位置。")
         input("按 Enter 結束……")
         return 2
 
     videos = collect(video_root, VIDEO_EXTS)
     if not videos:
-        print("\\n所選資料夾中沒有 MP4／MKV／M4V 影片。")
+        print("\n所選資料夾中沒有 MP4／MKV／M4V 影片。")
         input("按 Enter 結束……")
         return 1
 
@@ -2677,13 +2677,13 @@ def run_embedded_subtitle_export(mkvmerge, mkvextract, ffprobe):
     logfile = output_root / ("FRAME_Embedded_Subtitle_Export_{}.log".format(
         datetime.now().strftime("%Y%m%d_%H%M%S_%f")))
     with logfile.open("w", encoding="utf-8") as f:
-        f.write("FRAME Embedded Subtitle Export v{}\\nStarted: {}\\n".format(
+        f.write("FRAME Embedded Subtitle Export v{}\nStarted: {}\n".format(
             VERSION, datetime.now().isoformat(timespec="seconds")))
-        f.write("mkvmerge: {}\\nmkvextract: {}\\nffprobe: {}\\n".format(
+        f.write("mkvmerge: {}\nmkvextract: {}\nffprobe: {}\n".format(
             mkvmerge, mkvextract, ffprobe))
-        f.write("操作：只導出內嵌字幕；不修改來源影片、不重編碼、不建立重新封裝的正式影片。\\n")
+        f.write("操作：只導出內嵌字幕；不修改來源影片、不重編碼、不建立重新封裝的正式影片。\n")
 
-    print("\\n正在辨識影片內嵌字幕軌……")
+    print("\n正在辨識影片內嵌字幕軌……")
     jobs = []
     no_subtitle = []
     scan_failures = []
@@ -2715,19 +2715,19 @@ def run_embedded_subtitle_export(mkvmerge, mkvextract, ffprobe):
     scan_summary = (
         "影片 {} 個；含內嵌字幕 {} 個；字幕軌共 {} 條；無內嵌字幕 {} 個；辨識失敗 {} 個。"
         .format(len(videos), len(jobs), total_tracks, len(no_subtitle), len(scan_failures)))
-    write_log(logfile, "\\n掃描結果：" + scan_summary)
-    print("\\n掃描結果：" + scan_summary)
+    write_log(logfile, "\n掃描結果：" + scan_summary)
+    print("\n掃描結果：" + scan_summary)
     for video, reason in scan_failures:
-        print("辨識失敗：{}\\n  {}".format(video, reason))
+        print("辨識失敗：{}\n  {}".format(video, reason))
     if not jobs:
-        print("\\n沒有可導出的內嵌字幕軌。詳細日誌：{}".format(logfile))
+        print("\n沒有可導出的內嵌字幕軌。詳細日誌：{}".format(logfile))
         input("按 Enter 結束……")
         return 1 if scan_failures else 0
 
-    answer = input("\\n確認導出上述 {} 條內嵌字幕？輸入大寫 YES 才會開始：".format(total_tracks)).strip()
+    answer = input("\n確認導出上述 {} 條內嵌字幕？輸入大寫 YES 才會開始：".format(total_tracks)).strip()
     if answer != "YES":
         write_log(logfile, "使用者取消；沒有寫出字幕檔。")
-        print("\\n已取消，來源影片未被修改。")
+        print("\n已取消，來源影片未被修改。")
         input("按 Enter 結束……")
         return 0
 
@@ -2741,7 +2741,7 @@ def run_embedded_subtitle_export(mkvmerge, mkvextract, ffprobe):
     for index, (video, source_info, source_tracks) in enumerate(jobs, 1):
         target_dir = output_root / video.relative_to(video_root).parent
         target_dir.mkdir(parents=True, exist_ok=True)
-        write_log(logfile, "\\n[{}/{}] {}".format(index, len(jobs), video))
+        write_log(logfile, "\n[{}/{}] {}".format(index, len(jobs), video))
         plans = []
         unsupported = []
         for ordinal, track in enumerate(source_tracks, 1):
@@ -2790,7 +2790,7 @@ def run_embedded_subtitle_export(mkvmerge, mkvextract, ffprobe):
                         str(video),
                     ]
                     remux_proc = run_text(remux_cmd)
-                    remux_output = "\\n".join(
+                    remux_output = "\n".join(
                         item for item in (remux_proc.stdout, remux_proc.stderr) if item).strip()
                     if remux_output:
                         write_block(logfile, "mkvmerge 暫存字幕軌抽取容器輸出（{}）".format(video.name), remux_output)
@@ -2841,7 +2841,7 @@ def run_embedded_subtitle_export(mkvmerge, mkvextract, ffprobe):
                     specs.append("{}:{}".format(track_id, plan["temp_base"]))
 
                 extract_proc = run_text([mkvextract, "tracks", str(extraction_source)] + specs)
-                extract_output = "\\n".join(
+                extract_output = "\n".join(
                     item for item in (extract_proc.stdout, extract_proc.stderr) if item).strip()
                 if extract_output:
                     write_block(logfile, "mkvextract 內嵌字幕導出輸出（{}）".format(video.name), extract_output)
@@ -2904,16 +2904,16 @@ def run_embedded_subtitle_export(mkvmerge, mkvextract, ffprobe):
             write_log(logfile, "導出失敗：{}；{}".format(video, exc))
             print("失敗／需檢查：{}；{}".format(video.name, exc), flush=True)
 
-    write_log(logfile, "\\n完成：成功導出影片 {} 個；字幕軌 {} 條；不支援格式 {} 條；同名衝突跳過 {} 個影片；失敗 {} 個影片；無字幕影片 {} 個。".format(
+    write_log(logfile, "\n完成：成功導出影片 {} 個；字幕軌 {} 條；不支援格式 {} 條；同名衝突跳過 {} 個影片；失敗 {} 個影片；無字幕影片 {} 個。".format(
         exported_videos, exported_tracks, unsupported_tracks, collision_skips, failed_videos, len(no_subtitle)))
-    print("\\n全部完成。")
+    print("\n全部完成。")
     print("成功導出影片：{} 個；字幕軌：{} 條。".format(exported_videos, exported_tracks))
     print("不支援格式：{} 條；同名衝突跳過：{} 個影片；失敗：{} 個影片。".format(
         unsupported_tracks, collision_skips, failed_videos))
     print("沒有內嵌字幕的影片：{} 個。".format(len(no_subtitle)))
     print("字幕目錄：{}".format(output_root))
     print("詳細日誌：{}".format(logfile))
-    input("\\n按 Enter 結束……")
+    input("\n按 Enter 結束……")
     return 0 if failed_videos == 0 else 1
 
 
