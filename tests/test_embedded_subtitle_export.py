@@ -1,4 +1,5 @@
 import builtins
+from contextlib import ExitStack
 import importlib.util
 import tempfile
 import unittest
@@ -141,13 +142,25 @@ class EmbeddedSubtitleExportFlowTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
             return self._fake_extract(command)
 
-        with mock.patch.object(mod, "choose_folder", side_effect=[self.video_root, self.output_root]), \
-             mock.patch.object(mod, "mkvmerge_info", side_effect=fake_identify), \
-             mock.patch.object(mod, "run_text", side_effect=fake_run_text), \
-             mock.patch.object(mod, "validate_subtitle_source", return_value=(
-                 {"codec_name": "subrip"}, 1, "")), \
-             mock.patch.object(builtins, "input", side_effect=["YES", ""]):
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                mod, "choose_folder", side_effect=[self.video_root, self.output_root]
+            ))
+            stack.enter_context(mock.patch.object(
+                mod, "mkvmerge_info", side_effect=fake_identify
+            ))
+            stack.enter_context(mock.patch.object(
+                mod, "run_text", side_effect=fake_run_text
+            ))
+            stack.enter_context(mock.patch.object(
+                mod, "validate_subtitle_source",
+                return_value=({"codec_name": "subrip"}, 1, "")
+            ))
+            stack.enter_context(mock.patch.object(
+                builtins, "input", side_effect=["YES", ""]
+            ))
             return mod.run_embedded_subtitle_export("mkvmerge", "mkvextract", "ffprobe")
+
 
     def test_matroska_source_exports_embedded_subtitle_without_modifying_video(self):
         video = self.video_root / "Episode.S01E01.mkv"
