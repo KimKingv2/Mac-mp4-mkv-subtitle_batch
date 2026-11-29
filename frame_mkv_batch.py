@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # FRAME Cinema MKV Batch Muxer for macOS
-# v2.4.14: export the identifiable Chinese/bilingual subtitle track as a same-basename .zh sidecar alongside EN/JA/KO.
+# v2.4.16: add standalone extraction of every supported embedded subtitle track without remuxing the video.
 # Audio/subtitles/chapters/attachments are kept via MKVToolNix remux; source files are never modified.
 
 import json
@@ -19,7 +19,7 @@ from pathlib import Path
 from datetime import datetime
 from fractions import Fraction
 
-VERSION = "2.4.15-beta"
+VERSION = "2.4.16-beta"
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v"}
 SUB_EXTS = {".ass", ".ssa", ".srt"}
 EP_RE = re.compile(r"(?i)(?<![A-Z0-9])S(\d{1,2})[ ._-]*E(\d{1,3})(?![A-Z0-9])")
@@ -2592,6 +2592,331 @@ def export_chinese_sidecar(mkvextract, mkvmerge, ffprobe, output, logfile):
         mkvextract, mkvmerge, ffprobe, output, logfile, chinese=True)
 
 
+
+def embedded_subtitle_language_tag(properties):
+    """Return a safe filename language tag; never infer a language from subtitle text."""
+    props = properties or {}
+    candidates = (props.get("language_ietf"), props.get("language"))
+    for value in candidates:
+        raw = str(value or "").strip().replace("_", "-")
+        if not raw or raw.casefold() in {"und", "unknown", "zxx", "mis"}:
+            continue
+        safe = re.sub(r"[^A-Za-z0-9-]+", "-", raw).strip("-")
+        if safe:
+            return safe
+    return "und"
+
+
+def embedded_subtitle_name_component(value):
+    """Make a track title safe for a filename while retaining readable Unicode."""
+    value = str(value or "").strip()
+    value = re.sub(r'[\\x00-\\x1f<>:"/\\\\|?*]', "_", value)
+    value = re.sub(r"\\s+", "_", value)
+    value = re.sub(r"_+", "_", value).strip(" ._-")
+    return value[:48].rstrip(" ._-") or ""
+
+
+def plan_embedded_subtitle_export(video_path, output_dir, track, ordinal):
+    """Build collision-resistant output names for one embedded subtitle track."""
+    codec = english_subtitle_export_extension(track)
+    if codec is None:
+        props = track.get("properties", {}) or {}
+        codec_id = props.get("codec_id") or track.get("codec") or "未知編碼"
+        return None, "字幕格式 {} 暫不支援獨立匯出。".format(codec_id)
+
+    extension, companion_extensions = codec
+    props = track.get("properties", {}) or {}
+    language_tag = embedded_subtitle_language_tag(props)
+    track_name = embedded_subtitle_name_component(props.get("track_name"))
+    suffix = ".track{:02d}.{}".format(ordinal, language_tag)
+    if track_name:
+        suffix += "." + track_name
+    base = Path(output_dir) / (Path(video_path).stem + suffix)
+    final_paths = [Path(str(base) + extension)]
+    final_paths.extend(Path(str(base.with_suffix("")) + ext) for ext in companion_extensions)
+    return {
+        "ordinal": ordinal,
+        "extension": extension,
+        "companion_extensions": companion_extensions,
+        "final_paths": final_paths,
+        "track_name": props.get("track_name"),
+        "language": props.get("language"),
+        "language_ietf": props.get("language_ietf"),
+        "codec_id": props.get("codec_id") or track.get("codec"),
+    }, None
+
+
+def run_embedded_subtitle_export(mkvmerge, mkvextract, ffprobe):
+    """Extract every supported embedded subtitle track; never writes or re-encodes video."""
+    print("\\n" + "=" * 72)
+    print("獨立導出內嵌字幕")
+    print("只輸出字幕檔；不建立新影片、不重編碼、不修改來源影片。")
+    print("=" * 72)
+    try:
+        video_root = choose_folder("1/2：選擇影片根資料夾（包含 MP4／MKV／M4V）")
+        output_root = choose_folder("2/2：選擇獨立的字幕輸出資料夾")
+    except RuntimeError as exc:
+        print("\\n" + str(exc))
+        input("按 Enter 結束……")
+        return 1
+
+    video_root = video_root.resolve()
+    output_root = output_root.resolve()
+    if is_within(output_root, video_root) or is_within(video_root, output_root):
+        print("\\n安全停止：字幕輸出資料夾與影片來源資料夾不能互相包含，請選擇完全獨立的輸出位置。")
+        input("按 Enter 結束……")
+        return 2
+
+    videos = collect(video_root, VIDEO_EXTS)
+    if not videos:
+        print("\\n所選資料夾中沒有 MP4／MKV／M4V 影片。")
+        input("按 Enter 結束……")
+        return 1
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    logfile = output_root / ("FRAME_Embedded_Subtitle_Export_{}.log".format(
+        datetime.now().strftime("%Y%m%d_%H%M%S_%f")))
+    with logfile.open("w", encoding="utf-8") as f:
+        f.write("FRAME Embedded Subtitle Export v{}\\nStarted: {}\\n".format(
+            VERSION, datetime.now().isoformat(timespec="seconds")))
+        f.write("mkvmerge: {}\\nmkvextract: {}\\nffprobe: {}\\n".format(
+            mkvmerge, mkvextract, ffprobe))
+        f.write("操作：只導出內嵌字幕；不修改來源影片、不重編碼、不建立重新封裝的正式影片。\\n")
+
+    print("\\n正在辨識影片內嵌字幕軌……")
+    jobs = []
+    no_subtitle = []
+    scan_failures = []
+    total_tracks = 0
+    for video in videos:
+        try:
+            info, rc, stderr = mkvmerge_info(mkvmerge, video)
+            if stderr:
+                write_block(logfile, "mkvmerge -J 辨識輸出（{}）".format(video.name), stderr)
+            if rc == 1:
+                write_log(logfile, "警告：{} 的 mkvmerge -J 回傳代碼 1。".format(video))
+            tracks = [t for t in info.get("tracks", []) if t.get("type") == "subtitles"]
+            if not tracks:
+                no_subtitle.append(video)
+                write_log(logfile, "沒有內嵌字幕軌：{}".format(video))
+                continue
+            jobs.append((video, info, tracks))
+            total_tracks += len(tracks)
+            write_log(logfile, "辨識到內嵌字幕：{} 軌；{}".format(len(tracks), video))
+            for ordinal, track in enumerate(tracks, 1):
+                props = track.get("properties", {}) or {}
+                write_log(logfile, "  Track {}：ID={}；名稱={!r}；language={!r}；language_ietf={!r}；codec={!r}".format(
+                    ordinal, track.get("id"), props.get("track_name"), props.get("language"),
+                    props.get("language_ietf"), props.get("codec_id") or track.get("codec")))
+        except Exception as exc:
+            scan_failures.append((video, str(exc)))
+            write_log(logfile, "辨識失敗：{}；{}".format(video, exc))
+
+    scan_summary = (
+        "影片 {} 個；含內嵌字幕 {} 個；字幕軌共 {} 條；無內嵌字幕 {} 個；辨識失敗 {} 個。"
+        .format(len(videos), len(jobs), total_tracks, len(no_subtitle), len(scan_failures)))
+    write_log(logfile, "\\n掃描結果：" + scan_summary)
+    print("\\n掃描結果：" + scan_summary)
+    for video, reason in scan_failures:
+        print("辨識失敗：{}\\n  {}".format(video, reason))
+    if not jobs:
+        print("\\n沒有可導出的內嵌字幕軌。詳細日誌：{}".format(logfile))
+        input("按 Enter 結束……")
+        return 1 if scan_failures else 0
+
+    answer = input("\\n確認導出上述 {} 條內嵌字幕？輸入大寫 YES 才會開始：".format(total_tracks)).strip()
+    if answer != "YES":
+        write_log(logfile, "使用者取消；沒有寫出字幕檔。")
+        print("\\n已取消，來源影片未被修改。")
+        input("按 Enter 結束……")
+        return 0
+
+    exported_tracks = 0
+    exported_videos = 0
+    unsupported_tracks = 0
+    collision_skips = 0
+    failed_videos = len(scan_failures)
+    warning_videos = 0
+
+    for index, (video, source_info, source_tracks) in enumerate(jobs, 1):
+        target_dir = output_root / video.relative_to(video_root).parent
+        target_dir.mkdir(parents=True, exist_ok=True)
+        write_log(logfile, "\\n[{}/{}] {}".format(index, len(jobs), video))
+        plans = []
+        unsupported = []
+        for ordinal, track in enumerate(source_tracks, 1):
+            plan, reason = plan_embedded_subtitle_export(video, target_dir, track, ordinal)
+            if plan is None:
+                unsupported.append((ordinal, reason))
+                write_log(logfile, "Track {} 未導出：{}".format(ordinal, reason))
+                continue
+            plan["source_track"] = track
+            plans.append(plan)
+
+        unsupported_tracks += len(unsupported)
+        if unsupported:
+            warning_videos += 1
+        if not plans:
+            write_log(logfile, "此影片沒有目前支援格式的字幕軌，未產生輸出。")
+            print("跳過（字幕格式不支援）：{}".format(video.name), flush=True)
+            continue
+
+        existing = [str(path) for plan in plans for path in plan["final_paths"] if path.exists()]
+        if existing:
+            collision_skips += 1
+            write_log(logfile, "為防覆蓋，整部影片的字幕匯出全部跳過；已存在：{}".format(
+                "、".join(existing)))
+            print("跳過（同名字幕已存在，不覆蓋）：{}".format(video.name), flush=True)
+            continue
+
+        try:
+            with tempfile.TemporaryDirectory(prefix=".frame-embedded-sub-", dir=str(target_dir)) as temp_dir:
+                temp_root = Path(temp_dir)
+                container_type = str((source_info.get("container") or {}).get("type") or "")
+                is_matroska = ("matroska" in container_type.casefold()
+                               or "webm" in container_type.casefold()
+                               or video.suffix.casefold() == ".mkv")
+                extraction_source = video
+                extraction_tracks = source_tracks
+
+                # mkvextract requires a Matroska input. For MP4/M4V, create a
+                # temporary subtitle-only Matroska file: video/audio are excluded,
+                # so large source video streams are never copied into the temp file.
+                if not is_matroska:
+                    subtitle_only_mkv = temp_root / "embedded_subtitles_only.mkv"
+                    remux_cmd = [
+                        mkvmerge, "-o", str(subtitle_only_mkv),
+                        "--no-video", "--no-audio", "--no-attachments", "--no-chapters",
+                        str(video),
+                    ]
+                    remux_proc = run_text(remux_cmd)
+                    remux_output = "\\n".join(
+                        item for item in (remux_proc.stdout, remux_proc.stderr) if item).strip()
+                    if remux_output:
+                        write_block(logfile, "mkvmerge 暫存字幕軌抽取容器輸出（{}）".format(video.name), remux_output)
+                    if remux_proc.returncode not in (0, 1):
+                        raise RuntimeError("建立字幕專用暫存容器失敗，mkvmerge 退出碼 {}。".format(
+                            remux_proc.returncode))
+                    if not subtitle_only_mkv.is_file() or subtitle_only_mkv.stat().st_size <= 0:
+                        raise RuntimeError("mkvmerge 沒有產生有效的字幕專用暫存容器。")
+                    staged_info, staged_rc, staged_stderr = mkvmerge_info(mkvmerge, subtitle_only_mkv)
+                    if staged_stderr:
+                        write_block(logfile, "暫存字幕容器 mkvmerge -J stderr", staged_stderr)
+                    extraction_tracks = [
+                        track for track in staged_info.get("tracks", []) if track.get("type") == "subtitles"
+                    ]
+                    if len(extraction_tracks) != len(source_tracks):
+                        raise RuntimeError(
+                            "暫存容器字幕軌數量與來源不一致（來源 {} 條、暫存 {} 條），拒絕不完整導出。"
+                            .format(len(source_tracks), len(extraction_tracks)))
+                    for ordinal, (source_track, staged_track) in enumerate(
+                            zip(source_tracks, extraction_tracks), 1):
+                        source_props = source_track.get("properties", {}) or {}
+                        staged_props = staged_track.get("properties", {}) or {}
+                        source_codec = source_props.get("codec_id") or source_track.get("codec")
+                        staged_codec = staged_props.get("codec_id") or staged_track.get("codec")
+                        if source_codec and staged_codec and source_codec != staged_codec:
+                            raise RuntimeError(
+                                "第 {} 條字幕軌重新映射後 CodecID 不一致（{} → {}），拒絕導出。"
+                                .format(ordinal, source_codec, staged_codec))
+                    extraction_source = subtitle_only_mkv
+                    if remux_proc.returncode == 1 or staged_rc == 1:
+                        warning_videos += 1
+                        write_log(logfile, "警告：建立／辨識字幕專用暫存容器時有 mkvmerge 診斷訊息。")
+
+                specs = []
+                for plan in plans:
+                    source_ordinal = plan["ordinal"]
+                    extraction_track = extraction_tracks[source_ordinal - 1]
+                    track_id = extraction_track.get("id")
+                    if track_id is None:
+                        raise RuntimeError("第 {} 條字幕軌缺少可用的 Matroska Track ID。".format(
+                            source_ordinal))
+                    plan["temp_base"] = temp_root / ("track_{:02d}{}".format(
+                        source_ordinal, plan["extension"]))
+                    plan["temp_paths"] = [plan["temp_base"]]
+                    plan["temp_paths"].extend(
+                        Path(str(plan["temp_base"].with_suffix("")) + ext)
+                        for ext in plan["companion_extensions"])
+                    specs.append("{}:{}".format(track_id, plan["temp_base"]))
+
+                extract_proc = run_text([mkvextract, "tracks", str(extraction_source)] + specs)
+                extract_output = "\\n".join(
+                    item for item in (extract_proc.stdout, extract_proc.stderr) if item).strip()
+                if extract_output:
+                    write_block(logfile, "mkvextract 內嵌字幕導出輸出（{}）".format(video.name), extract_output)
+                write_log(logfile, "mkvextract 退出碼：{}".format(extract_proc.returncode))
+                if extract_proc.returncode not in (0, 1):
+                    raise RuntimeError("mkvextract 導出失敗，退出碼 {}。".format(extract_proc.returncode))
+                if extract_proc.returncode == 1:
+                    warning_videos += 1
+
+                for plan in plans:
+                    missing = [
+                        str(path) for path in plan["temp_paths"]
+                        if not path.is_file() or path.stat().st_size <= 0
+                    ]
+                    if missing:
+                        raise RuntimeError("Track {} 未產生完整且非空的字幕檔：{}".format(
+                            plan["ordinal"], "、".join(missing)))
+                    try:
+                        sub_info, packets, sub_stderr = validate_subtitle_source(
+                            ffprobe, plan["temp_base"])
+                        if sub_stderr:
+                            write_block(logfile, "Track {} 字幕驗證 stderr".format(plan["ordinal"]), sub_stderr)
+                        plan["packet_count"] = packets
+                        plan["codec_name"] = sub_info.get("codec_name", "未知格式")
+                    except Exception as exc:
+                        raise RuntimeError("Track {} 導出的字幕未通過 FFprobe 驗證：{}".format(
+                            plan["ordinal"], exc))
+
+                published_paths = []
+                try:
+                    for plan in plans:
+                        for temp_path, final_path in zip(plan["temp_paths"], plan["final_paths"]):
+                            atomic_publish_no_overwrite(temp_path, final_path)
+                            published_paths.append(final_path)
+                except Exception:
+                    for published_path in published_paths:
+                        try:
+                            published_path.unlink()
+                        except OSError:
+                            pass
+                    raise
+
+                for plan in plans:
+                    write_log(logfile, "導出成功：Track {}；格式 {}；{} 個字幕事件／封包；{}".format(
+                        plan["ordinal"], plan.get("codec_name", plan["extension"]),
+                        plan.get("packet_count", "未計數"), "、".join(
+                            str(path) for path in plan["final_paths"])))
+                exported_tracks += len(plans)
+                exported_videos += 1
+                if unsupported:
+                    print("完成（部分格式不支援）：{}；已導出 {} 軌。".format(
+                        video.name, len(plans)), flush=True)
+                else:
+                    print("完成：{}；已導出 {} 軌。".format(video.name, len(plans)), flush=True)
+
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            failed_videos += 1
+            write_log(logfile, "導出失敗：{}；{}".format(video, exc))
+            print("失敗／需檢查：{}；{}".format(video.name, exc), flush=True)
+
+    write_log(logfile, "\\n完成：成功導出影片 {} 個；字幕軌 {} 條；不支援格式 {} 條；同名衝突跳過 {} 個影片；失敗 {} 個影片；無字幕影片 {} 個。".format(
+        exported_videos, exported_tracks, unsupported_tracks, collision_skips, failed_videos, len(no_subtitle)))
+    print("\\n全部完成。")
+    print("成功導出影片：{} 個；字幕軌：{} 條。".format(exported_videos, exported_tracks))
+    print("不支援格式：{} 條；同名衝突跳過：{} 個影片；失敗：{} 個影片。".format(
+        unsupported_tracks, collision_skips, failed_videos))
+    print("沒有內嵌字幕的影片：{} 個。".format(len(no_subtitle)))
+    print("字幕目錄：{}".format(output_root))
+    print("詳細日誌：{}".format(logfile))
+    input("\\n按 Enter 結束……")
+    return 0 if failed_videos == 0 else 1
+
+
 def ffmpeg_encoder_names(ffmpeg):
     proc = run_text([ffmpeg, "-hide_banner", "-encoders"])
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -3690,8 +4015,9 @@ def main():
     print("1. 批次無損封裝（影片和音訊不重新編碼）")
     print("2. 批次重新編碼影片後封裝（音訊與字幕仍直接複製）")
     print("3. 單集編碼品質測試（只產生三段短樣片，強制試壓，不會自動跳過）")
-    process_choice = input("輸入 1、2 或 3（預設 1）：").strip() or "1"
-    if process_choice not in {"1", "2", "3"}:
+    print("4. 僅導出影片內嵌字幕（全部支援軌道；不封裝、不重新編碼影片）")
+    process_choice = input("輸入 1、2、3 或 4（預設 1）：").strip() or "1"
+    if process_choice not in {"1", "2", "3", "4"}:
         print("\n未選擇有效工作模式，已安全退出。")
         input("按 Enter 結束……")
         return 1
@@ -3711,6 +4037,9 @@ def main():
     for name, path in (("mkvmerge", mkvmerge), ("mkvextract", mkvextract)):
         proc = run_text([path, "--version"])
         print("{}：{}".format(name, (proc.stdout or proc.stderr).splitlines()[0] if (proc.stdout or proc.stderr) else path))
+
+    if process_choice == "4":
+        return run_embedded_subtitle_export(mkvmerge, mkvextract, ffprobe)
 
     transcode_settings = None
     if process_choice == "2":
