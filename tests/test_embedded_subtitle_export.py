@@ -1,6 +1,9 @@
+import builtins
 import importlib.util
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "frame_mkv_batch.py"
@@ -84,6 +87,98 @@ class EmbeddedSubtitleExportNamingTests(unittest.TestCase):
         )
         self.assertIsNone(plan)
         self.assertIn("S_UNKNOWN", error)
+
+
+class EmbeddedSubtitleExportFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.video_root = self.root / "source"
+        self.output_root = self.root / "output"
+        self.video_root.mkdir()
+        self.output_root.mkdir()
+        self.video_bytes = b"original video bytes"
+        self.subtitle_bytes = (
+            b"1\\n00:00:01,000 --> 00:00:02,000\\nEmbedded subtitle\\n"
+        )
+        self.track = {
+            "id": 2,
+            "type": "subtitles",
+            "codec": "SubRip/SRT",
+            "properties": {
+                "codec_id": "S_TEXT/UTF8",
+                "language": "eng",
+                "language_ietf": "en",
+                "track_name": "English",
+            },
+        }
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _fake_extract(self, command):
+        self.assertEqual(command[0], "mkvextract")
+        self.assertEqual(command[1], "tracks")
+        for spec in command[3:]:
+            _, destination = spec.split(":", 1)
+            Path(destination).write_bytes(self.subtitle_bytes)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def _run_export(self, video, source_info, staged_info=None):
+        calls = {"identify": 0}
+        def fake_identify(_tool, path):
+            calls["identify"] += 1
+            if calls["identify"] == 1:
+                return source_info, 0, ""
+            self.assertIsNotNone(staged_info)
+            return staged_info, 0, ""
+
+        def fake_run_text(command):
+            if command[0] == "mkvmerge":
+                self.assertIn("--no-video", command)
+                self.assertIn("--no-audio", command)
+                Path(command[2]).write_bytes(b"subtitle-only-matroska")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return self._fake_extract(command)
+
+        with mock.patch.object(mod, "choose_folder", side_effect=[self.video_root, self.output_root]), \\
+             mock.patch.object(mod, "mkvmerge_info", side_effect=fake_identify), \\
+             mock.patch.object(mod, "run_text", side_effect=fake_run_text), \\
+             mock.patch.object(mod, "validate_subtitle_source", return_value=(
+                 {"codec_name": "subrip"}, 1, "")), \\
+             mock.patch.object(builtins, "input", side_effect=["YES", ""]):
+            return mod.run_embedded_subtitle_export("mkvmerge", "mkvextract", "ffprobe")
+
+    def test_matroska_source_exports_embedded_subtitle_without_modifying_video(self):
+        video = self.video_root / "Episode.S01E01.mkv"
+        video.write_bytes(self.video_bytes)
+        source_info = {
+            "container": {"type": "Matroska"},
+            "tracks": [self.track],
+        }
+        result = self._run_export(video, source_info)
+        sidecar = self.output_root / "Episode.S01E01.track01.en.English.srt"
+        self.assertEqual(result, 0)
+        self.assertEqual(sidecar.read_bytes(), self.subtitle_bytes)
+        self.assertEqual(video.read_bytes(), self.video_bytes)
+
+    def test_mp4_source_uses_subtitle_only_temporary_container(self):
+        video = self.video_root / "Episode.S01E01.mp4"
+        video.write_bytes(self.video_bytes)
+        source_info = {
+            "container": {"type": "QuickTime/MP4"},
+            "tracks": [self.track],
+        }
+        staged_track = dict(self.track, id=0)
+        staged_info = {
+            "container": {"type": "Matroska"},
+            "tracks": [staged_track],
+        }
+        result = self._run_export(video, source_info, staged_info)
+        sidecar = self.output_root / "Episode.S01E01.track01.en.English.srt"
+        self.assertEqual(result, 0)
+        self.assertEqual(sidecar.read_bytes(), self.subtitle_bytes)
+        self.assertEqual(video.read_bytes(), self.video_bytes)
 
 
 if __name__ == "__main__":
