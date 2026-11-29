@@ -99,7 +99,7 @@ class EmbeddedSubtitleExportFlowTests(unittest.TestCase):
         self.output_root.mkdir()
         self.video_bytes = b"original video bytes"
         self.subtitle_bytes = (
-            b"1\\n00:00:01,000 --> 00:00:02,000\\nEmbedded subtitle\\n"
+            b"1\n00:00:01,000 --> 00:00:02,000\nEmbedded subtitle\n"
         )
         self.track = {
             "id": 2,
@@ -141,11 +141,11 @@ class EmbeddedSubtitleExportFlowTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
             return self._fake_extract(command)
 
-        with mock.patch.object(mod, "choose_folder", side_effect=[self.video_root, self.output_root]), \\
-             mock.patch.object(mod, "mkvmerge_info", side_effect=fake_identify), \\
-             mock.patch.object(mod, "run_text", side_effect=fake_run_text), \\
+        with mock.patch.object(mod, "choose_folder", side_effect=[self.video_root, self.output_root]), \
+             mock.patch.object(mod, "mkvmerge_info", side_effect=fake_identify), \
+             mock.patch.object(mod, "run_text", side_effect=fake_run_text), \
              mock.patch.object(mod, "validate_subtitle_source", return_value=(
-                 {"codec_name": "subrip"}, 1, "")), \\
+                 {"codec_name": "subrip"}, 1, "")), \
              mock.patch.object(builtins, "input", side_effect=["YES", ""]):
             return mod.run_embedded_subtitle_export("mkvmerge", "mkvextract", "ffprobe")
 
