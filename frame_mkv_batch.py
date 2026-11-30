@@ -19,7 +19,7 @@ from pathlib import Path
 from datetime import datetime
 from fractions import Fraction
 
-VERSION = "2.4.16-beta"
+VERSION = "2.4.17-beta"
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v"}
 SUB_EXTS = {".ass", ".ssa", ".srt"}
 EP_RE = re.compile(r"(?i)(?<![A-Z0-9])S(\d{1,2})[ ._-]*E(\d{1,3})(?![A-Z0-9])")
@@ -539,6 +539,105 @@ def ffprobe_info(ffprobe, path):
     except Exception as exc:
         raise RuntimeError("無法解析 ffprobe 資訊：{}；{}".format(exc, proc.stdout[-1000:]))
     return data, proc.stderr
+
+
+def find_mkvpropedit(mkvmerge=None):
+    """Find mkvpropedit next to the selected MKVToolNix executable or in common install paths."""
+    candidates = [
+        Path("/opt/homebrew/bin/mkvpropedit"),
+        Path("/usr/local/bin/mkvpropedit"),
+        Path("/Applications/MKVToolNix.app/Contents/MacOS/mkvpropedit"),
+    ]
+    if mkvmerge:
+        candidates.insert(0, Path(mkvmerge).with_name("mkvpropedit"))
+    app_dir = Path("/Applications")
+    if app_dir.exists():
+        candidates.extend(app_dir.glob("MKVToolNix*.app/Contents/MacOS/mkvpropedit"))
+    return find_tool("mkvpropedit", candidates)
+
+
+def normalize_progressive_mkv_flag(mkvmerge, ffprobe, source_probe, output, logfile,
+                                   context="最終 MKV "):
+    """Write Matroska's explicit progressive flag when a progressive source was remuxed.
+
+    MP4 sources can report field_order=progressive while a remuxed MKV reports None
+    because the Matroska FlagInterlaced element is left undetermined. Setting
+    interlaced=2 records 'progressive' in the container without touching encoded
+    video/audio packets. We only do this for exactly one source/output video track
+    and independently re-probe the result before the normal strict verification.
+    """
+    source_videos = [
+        stream for stream in (source_probe or {}).get("streams", [])
+        if stream.get("codec_type") == "video"
+    ]
+    if len(source_videos) != 1 or source_videos[0].get("field_order") != "progressive":
+        return True, ""
+
+    try:
+        output_probe, probe_stderr = ffprobe_info(ffprobe, output)
+    except Exception as exc:
+        return False, "{}無法檢查輸出影片 field_order，不能設定 progressive 標記：{}。".format(
+            context, exc)
+    if probe_stderr:
+        write_block(logfile, "{}設定 progressive 前 ffprobe stderr".format(context), probe_stderr)
+
+    output_videos = [
+        stream for stream in output_probe.get("streams", [])
+        if stream.get("codec_type") == "video"
+    ]
+    if len(output_videos) != 1:
+        return False, "{}來源為 progressive，但輸出影片軌數量不是 1，拒絕自動修改。".format(context)
+    if output_videos[0].get("field_order") == "progressive":
+        write_log(logfile, "{}來源／輸出的 FFprobe field_order 均為 progressive，無需補寫旗標。".format(context))
+        return True, ""
+
+    mkvpropedit = find_mkvpropedit(mkvmerge)
+    if not mkvpropedit:
+        return False, ("{}來源 field_order=progressive、輸出尚未回報 progressive，"
+                       "但找不到與 mkvmerge 配套的 mkvpropedit；未放寬驗證。").format(context)
+
+    cmd = [
+        mkvpropedit, str(output),
+        "--edit", "track:v1",
+        "--set", "interlaced=2",
+    ]
+    try:
+        proc = run_text(cmd)
+    except Exception as exc:
+        return False, "{}執行 mkvpropedit 設定 progressive 旗標失敗：{}。".format(context, exc)
+
+    propedit_output = "\\n".join(
+        value for value in (proc.stdout, proc.stderr) if value
+    ).strip()
+    if propedit_output:
+        write_block(logfile, "{}mkvpropedit progressive 旗標設定輸出".format(context), propedit_output)
+    if proc.returncode not in (0, 1):
+        return False, "{}mkvpropedit 設定 progressive 旗標失敗，退出碼 {}。".format(
+            context, proc.returncode)
+
+    try:
+        checked_probe, checked_stderr = ffprobe_info(ffprobe, output)
+    except Exception as exc:
+        return False, "{}設定 progressive 後無法重新讀取 FFprobe：{}。".format(context, exc)
+    if checked_stderr:
+        write_block(logfile, "{}設定 progressive 後 ffprobe stderr".format(context), checked_stderr)
+    checked_videos = [
+        stream for stream in checked_probe.get("streams", [])
+        if stream.get("codec_type") == "video"
+    ]
+    if len(checked_videos) != 1 or checked_videos[0].get("field_order") != "progressive":
+        actual = checked_videos[0].get("field_order") if len(checked_videos) == 1 else "video-track-count={}".format(len(checked_videos))
+        return False, "{}寫入 interlaced=2 後，FFprobe 仍未回報 progressive（實際 {!r}）；停止發布。".format(
+            context, actual)
+
+    write_log(
+        logfile,
+        "{}來源 FFprobe field_order=progressive；已用 mkvpropedit 在 Matroska 影片軌寫入 interlaced=2，"
+        "並重新確認輸出 field_order=progressive。影片／音訊未重新編碼。".format(context)
+    )
+    if proc.returncode == 1:
+        write_log(logfile, "{}mkvpropedit 回報警告退出碼 1，但重新讀取已確認 progressive 旗標生效。".format(context))
+    return True, ""
 
 
 def mkvmerge_info(mkvmerge, path):
@@ -2332,6 +2431,10 @@ def mux_append_one(mkvmerge, mkvextract, ffmpeg, ffprobe, video, subtitle, outpu
         return False, "mkvmerge 封裝失敗，退出碼 {}；詳見日誌。".format(proc.returncode)
     if not output.exists() or output.stat().st_size == 0:
         return False, "沒有產生有效輸出檔。"
+    progressive_ok, progressive_message = normalize_progressive_mkv_flag(
+        mkvmerge, ffprobe, source_probe, output, logfile, context="追加字幕後 ")
+    if not progressive_ok:
+        return False, progressive_message
     ok, message, warnings = validate_append_output(
         mkvmerge, ffmpeg, ffprobe, output, source_probe, source_mkv,
         mode, new_language, new_name, logfile, selected_default_source_id, external_is_default,
@@ -3609,6 +3712,11 @@ def mux_two_external_subtitles(mkvmerge, mkvextract, ffmpeg, ffprobe, video, pri
         return False, "mkvmerge 封裝失敗，退出碼 {}；詳見日誌。".format(proc.returncode)
     if not output.exists() or output.stat().st_size == 0:
         return False, "沒有產生有效的輸出檔。"
+
+    progressive_ok, progressive_message = normalize_progressive_mkv_flag(
+        mkvmerge, ffprobe, source_probe, output, logfile, context="最終 MKV ")
+    if not progressive_ok:
+        return False, progressive_message
 
     ok, message, warnings = verify_output(
         mkvmerge, ffmpeg, ffprobe, output, source_probe, logfile,
