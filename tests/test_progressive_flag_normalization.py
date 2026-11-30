@@ -49,7 +49,7 @@ class ProgressiveFlagNormalizationTests(unittest.TestCase):
                 return_value=SimpleNamespace(returncode=0, stdout="updated", stderr=""),
             ) as run:
                 ok, message = mod.normalize_progressive_mkv_flag(
-                    mkvmerge, "ffprobe", source, output, None)
+                    mkvmerge, "ffprobe", source, output, Path(folder) / "test.log")
 
             self.assertTrue(ok, message)
             run.assert_called_once_with([
@@ -65,7 +65,7 @@ class ProgressiveFlagNormalizationTests(unittest.TestCase):
                 mod, "ffprobe_info", return_value=(self.probe("progressive"), "")
             ), mock.patch.object(mod, "run_text") as run:
                 ok, message = mod.normalize_progressive_mkv_flag(
-                    mkvmerge, "ffprobe", self.probe("progressive"), output, None)
+                    mkvmerge, "ffprobe", self.probe("progressive"), output, Path(folder) / "test.log")
 
             self.assertTrue(ok, message)
             run.assert_not_called()
@@ -79,7 +79,7 @@ class ProgressiveFlagNormalizationTests(unittest.TestCase):
                 mod, "run_text"
             ) as run:
                 ok, message = mod.normalize_progressive_mkv_flag(
-                    mkvmerge, "ffprobe", self.probe("unknown"), output, None)
+                    mkvmerge, "ffprobe", self.probe("unknown"), output, Path(folder) / "test.log")
 
             self.assertTrue(ok, message)
             probe.assert_not_called()
@@ -98,7 +98,7 @@ class ProgressiveFlagNormalizationTests(unittest.TestCase):
                 mod, "ffprobe_info", return_value=(self.probe(None), "")
             ), mock.patch.object(mod, "run_text") as run:
                 ok, message = mod.normalize_progressive_mkv_flag(
-                    str(mkvmerge), "ffprobe", self.probe("progressive"), output, None)
+                    str(mkvmerge), "ffprobe", self.probe("progressive"), output, Path(folder) / "test.log")
 
             self.assertFalse(ok)
             self.assertIn("找不到", message)
@@ -120,7 +120,7 @@ class ProgressiveFlagNormalizationTests(unittest.TestCase):
                 return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
             ):
                 ok, message = mod.normalize_progressive_mkv_flag(
-                    mkvmerge, "ffprobe", self.probe("progressive"), output, None)
+                    mkvmerge, "ffprobe", self.probe("progressive"), output, Path(folder) / "test.log")
 
             self.assertFalse(ok)
             self.assertIn("仍未回報 progressive", message)
