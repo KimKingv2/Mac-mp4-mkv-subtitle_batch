@@ -606,7 +606,7 @@ def normalize_progressive_mkv_flag(mkvmerge, ffprobe, source_probe, output, logf
     except Exception as exc:
         return False, "{}執行 mkvpropedit 設定 progressive 旗標失敗：{}。".format(context, exc)
 
-    propedit_output = "\\n".join(
+    propedit_output = "\n".join(
         value for value in (proc.stdout, proc.stderr) if value
     ).strip()
     if propedit_output:
